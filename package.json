@@ -15,7 +15,8 @@
     "test": "npm run test:backend && npm run test:frontend",
     "lint:backend": "cd backend && cargo fmt --check && cargo clippy -- -D warnings",
     "lint:frontend": "cd frontend && pnpm lint",
-    "lint": "npm run lint:backend && npm run lint:frontend"
+    "lint": "npm run lint:backend && npm run lint:frontend",
+    "keep-alive": "node scripts/keep-alive.mjs"
   },
   "devDependencies": {
     "@types/pg": "^8.23.1",

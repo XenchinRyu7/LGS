@@ -3,6 +3,12 @@
   "buildCommand": "cd frontend && pnpm build && cp -r .vercel ../",
   "outputDirectory": ".vercel/output",
   "installCommand": "pnpm install --no-frozen-lockfile && cd frontend && pnpm install",
+  "crons": [
+    {
+      "path": "/api/keep-alive",
+      "schedule": "0 7 * * *"
+    }
+  ],
   "rewrites": [
     {
       "source": "/api/v1/:path*",

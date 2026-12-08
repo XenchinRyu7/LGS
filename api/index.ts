@@ -1,6 +1,8 @@
 import type { IncomingMessage, ServerResponse } from 'http';
 import { Pool } from 'pg';
 import crypto from 'crypto';
+import net from 'net';
+import tls from 'tls';
 
 // Initialize PostgreSQL pool if DATABASE_URL is available
 let pool: Pool | null = null;
@@ -416,6 +418,209 @@ async function parseBody(req: IncomingMessage): Promise<any> {
   });
 }
 
+// Helper: RESP protocol encoder & keep-alive ping for Redis (Upstash / native)
+function encodeRespCommand(...args: string[]): string {
+  let out = `*${args.length}\r\n`;
+  for (const arg of args) {
+    out += `$${Buffer.byteLength(arg, 'utf8')}\r\n${arg}\r\n`;
+  }
+  return out;
+}
+
+function sendRedisCommands(redisUrl: string, commands: string[][], timeoutMs = 8000): Promise<Array<{ command: string; reply: string }>> {
+  return new Promise((resolve, reject) => {
+    let parsed: URL;
+    try {
+      parsed = new URL(redisUrl.trim().replace(/@https?:\/\//i, '@'));
+    } catch (err: any) {
+      return reject(new Error(`Invalid REDIS_URL format: ${err?.message || err}`));
+    }
+
+    const useTls = parsed.protocol === 'rediss:';
+    const host = parsed.hostname;
+    const port = Number(parsed.port) || 6379;
+    const username = parsed.username ? decodeURIComponent(parsed.username) : '';
+    const password = parsed.password ? decodeURIComponent(parsed.password) : '';
+
+    const queue: string[][] = [];
+    if (password) {
+      if (username) {
+        queue.push(['AUTH', username, password]);
+      } else {
+        queue.push(['AUTH', password]);
+      }
+    }
+    queue.push(...commands);
+
+    const socket = useTls
+      ? tls.connect({ host, port, servername: host, rejectUnauthorized: true })
+      : net.connect({ host, port });
+
+    let settled = false;
+    let buffer = '';
+    let step = 0;
+    const replies: Array<{ command: string; reply: string }> = [];
+
+    const finish = (err: Error | null, result?: Array<{ command: string; reply: string }>) => {
+      if (settled) return;
+      settled = true;
+      if (err) {
+        socket.destroy();
+        reject(err);
+      } else {
+        socket.end();
+        resolve(result || []);
+      }
+    };
+
+    socket.setTimeout(timeoutMs);
+    socket.on('timeout', () => finish(new Error(`Redis connection timed out after ${timeoutMs}ms`)));
+    socket.on('error', (err) => finish(err));
+
+    const sendNext = () => {
+      if (step >= queue.length) {
+        try {
+          socket.write(encodeRespCommand('QUIT'));
+        } catch {
+          // ignore
+        }
+        return finish(null, replies);
+      }
+      socket.write(encodeRespCommand(...queue[step]));
+    };
+
+    socket.on(useTls ? 'secureConnect' : 'connect', () => sendNext());
+
+    socket.on('data', (chunk) => {
+      buffer += chunk.toString('utf8');
+      while (buffer.includes('\r\n')) {
+        const idx = buffer.indexOf('\r\n');
+        const line = buffer.slice(0, idx);
+        buffer = buffer.slice(idx + 2);
+
+        if (line.startsWith('-')) {
+          return finish(new Error(`Redis error on ${queue[step]?.[0]}: ${line.slice(1)}`));
+        }
+
+        replies.push({ command: queue[step]?.[0] || '', reply: line });
+        step += 1;
+        sendNext();
+        if (settled) break;
+      }
+    });
+  });
+}
+
+async function runKeepAlive() {
+  const nowIso = new Date().toISOString();
+  const result: {
+    status: string;
+    timestamp: string;
+    supabase: Record<string, any>;
+    redis: Record<string, any>;
+  } = {
+    status: 'ok',
+    timestamp: nowIso,
+    supabase: { status: 'skipped', reason: 'DATABASE_URL not configured' },
+    redis: { status: 'skipped', reason: 'REDIS_URL or UPSTASH_REDIS_REST_* not configured' },
+  };
+
+  // 1. Ping Supabase PostgreSQL (read + write heartbeat so 7-day idle pause resets)
+  if (pool) {
+    const dbStart = Date.now();
+    try {
+      try {
+        await pool.query(`
+          CREATE TABLE IF NOT EXISTS public._elgs_keepalive (
+            id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
+            last_ping TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            ping_count BIGINT NOT NULL DEFAULT 1
+          )
+        `);
+        const dbRes = await pool.query(`
+          INSERT INTO public._elgs_keepalive (id, last_ping, ping_count)
+          VALUES (1, NOW(), 1)
+          ON CONFLICT (id) DO UPDATE
+            SET last_ping = EXCLUDED.last_ping,
+                ping_count = public._elgs_keepalive.ping_count + 1
+          RETURNING last_ping, ping_count
+        `);
+        result.supabase = {
+          status: 'ok',
+          mode: 'heartbeat-upsert',
+          last_ping: dbRes.rows[0]?.last_ping,
+          ping_count: Number(dbRes.rows[0]?.ping_count ?? 1),
+          latency_ms: Date.now() - dbStart,
+        };
+      } catch {
+        const dbRes = await pool.query('SELECT NOW() AS last_ping');
+        result.supabase = {
+          status: 'ok',
+          mode: 'select-now-fallback',
+          last_ping: dbRes.rows[0]?.last_ping,
+          latency_ms: Date.now() - dbStart,
+        };
+      }
+    } catch (err: any) {
+      result.status = 'degraded';
+      result.supabase = { status: 'error', message: err?.message || 'Supabase ping failed' };
+    }
+  }
+
+  // 2. Ping Upstash / Native Redis (PING + SET with 7-day TTL so 14-day idle pause resets)
+  const restUrl = process.env.UPSTASH_REDIS_REST_URL?.trim();
+  const restToken = process.env.UPSTASH_REDIS_REST_TOKEN?.trim();
+  const redisUrl = process.env.REDIS_URL?.trim();
+  const redisStart = Date.now();
+  const ttlSeconds = String(60 * 60 * 24 * 7);
+
+  if (restUrl && restToken) {
+    try {
+      const response = await fetch(`${restUrl.replace(/\/$/, '')}/pipeline`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${restToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify([
+          ['PING'],
+          ['SET', 'elgs:keepalive', nowIso, 'EX', ttlSeconds],
+        ]),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!response.ok) {
+        throw new Error(`Upstash REST HTTP ${response.status}`);
+      }
+      result.redis = {
+        status: 'ok',
+        mode: 'upstash-rest',
+        latency_ms: Date.now() - redisStart,
+      };
+    } catch (err: any) {
+      result.status = 'degraded';
+      result.redis = { status: 'error', message: err?.message || 'Redis REST ping failed' };
+    }
+  } else if (redisUrl) {
+    try {
+      const replies = await sendRedisCommands(redisUrl, [
+        ['PING'],
+        ['SET', 'elgs:keepalive', nowIso, 'EX', ttlSeconds],
+      ]);
+      result.redis = {
+        status: 'ok',
+        mode: 'redis-tcp-tls',
+        replies: replies.filter((r) => r.command !== 'AUTH'),
+        latency_ms: Date.now() - redisStart,
+      };
+    } catch (err: any) {
+      result.status = 'degraded';
+      result.redis = { status: 'error', message: err?.message || 'Redis TCP/TLS ping failed' };
+    }
+  }
+
+  return result;
+}
+
 // Vercel Serverless Function Handler
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   // Handle CORS Preflight
@@ -450,15 +655,30 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
   const method = req.method?.toUpperCase() || 'GET';
 
   try {
-    // 1. Health
+    // 1. Health & Keep-Alive (Prevents Supabase & Redis Free-Tier Pause)
     if (pathname === '/health' && method === 'GET') {
       return sendJson(res, 200, {
         status: 'ok',
         version: '1.0.0',
         environment: 'vercel-serverless',
         database: pool ? 'connected (Supabase PostgreSQL)' : 'in-memory (enterprise seed)',
+        redis: process.env.REDIS_URL || process.env.UPSTASH_REDIS_REST_URL ? 'configured' : 'not configured',
         timestamp: new Date().toISOString(),
       });
+    }
+
+    if (pathname === '/keep-alive' && (method === 'GET' || method === 'POST')) {
+      const cronSecret = process.env.CRON_SECRET?.trim();
+      if (cronSecret) {
+        const authHeader = req.headers.authorization;
+        if (authHeader !== `Bearer ${cronSecret}`) {
+          return sendJson(res, 401, { error: 'Unauthorized' });
+        }
+      }
+
+      const keepAliveResult = await runKeepAlive();
+      const statusCode = keepAliveResult.status === 'ok' ? 200 : 502;
+      return sendJson(res, statusCode, keepAliveResult);
     }
 
     // 2. Auth Routes

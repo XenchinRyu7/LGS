@@ -1,0 +1,48 @@
+name: Keep-Alive Supabase & Redis
+
+on:
+  schedule:
+    # Runs every 2 days at 07:00 UTC (14:00 WIB)
+    # Prevents Supabase (7-day idle pause) and Upstash Redis (14-day idle archive/pause)
+    - cron: '0 7 */2 * *'
+  workflow_dispatch:
+
+jobs:
+  keep-alive:
+    name: Ping Supabase PostgreSQL & Upstash Redis
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install pg driver
+        run: npm install --no-save --ignore-scripts pg
+
+      - name: Run Supabase & Redis Keep-Alive
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+          UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}
+          UPSTASH_REDIS_REST_TOKEN: ${{ secrets.UPSTASH_REDIS_REST_TOKEN }}
+        run: node scripts/keep-alive.mjs
+
+      - name: Optional Vercel Endpoint Ping
+        if: ${{ vars.APP_URL != '' || secrets.APP_URL != '' }}
+        env:
+          APP_URL: ${{ secrets.APP_URL || vars.APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          TARGET="${APP_URL%/}/api/keep-alive"
+          if [ -n "$CRON_SECRET" ]; then
+            curl -fsS -H "Authorization: Bearer $CRON_SECRET" "$TARGET"
+          else
+            curl -fsS "$TARGET"
+          fi
+          echo ""
